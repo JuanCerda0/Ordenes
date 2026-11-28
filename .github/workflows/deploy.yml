@@ -3,11 +3,21 @@ name: CI - Microservicio de Órdenes
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ordenes-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ci-build-and-test:
     name: Build, Test & Artifact - Órdenes
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       mysql:
         image: mysql:8.0
@@ -36,31 +46,35 @@ jobs:
           cache: "maven"
 
       - name: Ejecutar pruebas unitarias (JUnit)
-        run: ./mvnw test
+        run: ./mvnw --batch-mode test
         env:
           SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3307/db_ordenes?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
           SPRING_DATASOURCE_USERNAME: ordenes_ci
           SPRING_DATASOURCE_PASSWORD: ordenes_ci_password
           JWT_SECRET_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          JWT_ISSUER: eventpass-users
 
       - name: Empaquetar aplicacion (.jar)
-        run: ./mvnw package -DskipTests
+        run: ./mvnw --batch-mode package -DskipTests
 
       - name: Guardar artefacto compilado en GitHub
         uses: actions/upload-artifact@v4
         with:
           name: ordenes-jar
-          path:
-            target/*.jar
+          path: target/ordenes-*.jar
+          if-no-files-found: error
 
-            #  -------------------------------------------------------------------------
-  #  OPCIONAL: Descomenta este bloque cuando tengas AWS Academy encendido
-  #  y los 3 Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN)
-  #  -------------------------------------------------------------------------
   cd-deploy-aws:
     name: 2. Despliegue Continuo a AWS
-    needs: ci-build-and-test # Solo se ejecuta si el paso 1 sale en verde
+    needs: ci-build-and-test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
     steps:
       - name: Descargar codigo del repositorio
@@ -69,16 +83,45 @@ jobs:
       - name: Descargar artefacto .jar generado en el paso anterior
         uses: actions/download-artifact@v4
         with:
-          name: microservicio-jar
+          name: ordenes-jar
           path: target/
 
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validar requisitos de despliegue
+        id: prerequisites
+        shell: bash
+        run: |
+          missing=0
+          if [ ! -f serverless.yml ] && [ ! -f serverless.yaml ]; then
+            echo "Falta serverless.yml: AWS Lambda necesita una configuracion de despliegue."
+            missing=1
+          fi
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "Faltan AWS_ACCESS_KEY_ID o AWS_SECRET_ACCESS_KEY."
+            missing=1
+          fi
+          if [ -z "$AWS_SESSION_TOKEN" ]; then
+            echo "AWS_SESSION_TOKEN no esta definido. Es obligatorio en AWS Academy."
+          fi
+          if [ "$missing" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Configurar credenciales temporales de AWS Academy
+        if: steps.prerequisites.outputs.ready == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: us-east-1
+          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
       - name: Desplegar a AWS Cloud (Serverless)
+        if: steps.prerequisites.outputs.ready == 'true'
         run: npx serverless@3.38.0 deploy --stage dev
