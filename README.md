@@ -110,7 +110,7 @@ El primer script solo envía configuración al manager mediante SSM; `.env.swarm
 
 Los workflows `CI Órdenes` y `CD Órdenes` se activan en `develop`. CI ejecuta Maven y construye Docker sin depender de MySQL externo. CD solo despliega desde el fork `git-john-droid/Ordenes`: requiere los secretos temporales `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, ECR en `us-east-1` y el manager activo. Provisiona ECR, publica una imagen etiquetada con el SHA y actualiza Swarm mediante SSM. `workflow_dispatch` permite ejecución manual; `CD_ENABLED=true` en las variables del fork habilita el disparo automático por push. La cuenta principal puede conservar su fork para atribución del trabajo aunque sus Actions estén bloqueadas por facturación.
 
-La prueba integrada de SQS → Lambda → Eventos/Tickets → estado final y el acceso por API Gateway pertenecen a pasos posteriores.
+El flujo SQS → Lambda → Eventos/Tickets → estado final se probó en el laboratorio. API Gateway sigue pendiente.
 
 ### Evidencia del laboratorio (30-11-2026)
 
@@ -121,3 +121,5 @@ La prueba integrada de SQS → Lambda → Eventos/Tickets → estado final y el 
 - CI aprobó las pruebas Maven, pero el primer build Docker en GitHub recibió `429` de Maven Central al descargar el wrapper. El Dockerfile ahora reintenta esa descarga y la [CI de corrección](https://github.com/git-john-droid/Ordenes/actions/runs/46414891333) terminó en éxito.
 - Con `CD_ENABLED=true` en el fork de Actions, el push de `develop` lanzó [CI](https://github.com/git-john-droid/Ordenes/actions/runs/46415371024) y [CD](https://github.com/git-john-droid/Ordenes/actions/runs/46415370708) automáticamente; ambos terminaron en éxito. CD publicó la imagen `8468897eb6b99e638839642b6415d27a08fae275` y actualizó Swarm por SSM. Órdenes quedó `2/2`, MySQL `1/1` y el healthcheck privado devolvió `200` desde el worker.
 - Los secretos de AWS Academy caducan al cerrar la sesión del laboratorio. Para nuevos pushes, renueva los tres secrets del fork; el `.env` del manager permanece en su disco. El manager `t3.medium` consume créditos mientras siga encendido.
+- Para el flujo asíncrono se configuró `SQS_ENABLED=true` y la URL de `eventpass-ordenes-pendientes` en el `.env` privado del manager, y se volvió a desplegar el stack `2/2`. El worker recibió `LabInstanceProfile` para que ambas réplicas puedan publicar con el SDK sin incluir claves AWS en la imagen.
+- Desde el worker, una compra creó la orden `1` como `PENDIENTE` (`202`); Lambda la terminó `EMITIDA`, reservó dos cupos del evento `1` y Tickets emitió dos tickets. Otra compra creó la orden `2` como `PENDIENTE` (`202`) y terminó `RECHAZADA` por `AFORO_INSUFICIENTE`, sin tickets. Un mensaje idéntico de la orden `1` no cambió su estado ni duplicó tickets. La prueba reproducible está en `Tickets-EventPass/infra/aws/flow_lab.py` del espacio de trabajo.
