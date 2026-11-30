@@ -73,4 +73,5 @@ jobs:
         run: python3 scripts/deploy-aws-ssm.py --service ordenes --image '${{ steps.image.outputs.uri }}'
       - name: Registrar resultado
         if: steps.manager.outputs.ready == 'true'
-        run: echo "Órdenes desplegado: ${{ steps.image.outputs.uri }}" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "Órdenes desplegado: ${{ steps.image.outputs.uri }}" >> "$GITHUB_STEP_SUMMARY"
