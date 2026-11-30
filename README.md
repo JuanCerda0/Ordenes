@@ -111,3 +111,11 @@ El primer script solo envía configuración al manager mediante SSM; `.env.swarm
 Los workflows `CI Órdenes` y `CD Órdenes` se activan en `develop`. CI ejecuta Maven y construye Docker sin depender de MySQL externo. CD solo despliega desde el fork `git-john-droid/Ordenes`: requiere los secretos temporales `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, ECR en `us-east-1` y el manager activo. Provisiona ECR, publica una imagen etiquetada con el SHA y actualiza Swarm mediante SSM. `workflow_dispatch` permite ejecución manual; `CD_ENABLED=true` en las variables del fork habilita el disparo automático por push. La cuenta principal puede conservar su fork para atribución del trabajo aunque sus Actions estén bloqueadas por facturación.
 
 La prueba integrada de SQS → Lambda → Eventos/Tickets → estado final y el acceso por API Gateway pertenecen a pasos posteriores.
+
+### Evidencia del laboratorio (30-11-2026)
+
+- El fork personal `JuanCerda0/Ordenes` y el fork de Actions `git-john-droid/Ordenes` recibieron `develop`; el repositorio original `dariosalascardyn/Ordenes` no se modificó.
+- ECR `eventpass-ordenes` se provisionó con etiquetas inmutables y escaneo al publicar. La imagen `71a61635ce43c7239e7e16328b01daf30e772b6e` se publicó desde [CD manual](https://github.com/git-john-droid/Ordenes/actions/runs/46370048195). Esa ejecución falló esperando que el primer arranque de MySQL terminara; el stack se recuperó después con la misma imagen.
+- En Swarm: Órdenes `2/2` y MySQL `1/1`. Desde el worker, `/actuator/health` respondió `200`. Users, Tickets y Eventos conservaron también sus réplicas.
+- El manager necesitó pasar de `t3.small` a `t3.medium` para ejecutar los cuatro stacks del laboratorio. Sus volúmenes quedan en el mismo disco; la IP pública cambia al detener e iniciar la instancia. El puerto `8083` está permitido solo desde el grupo de seguridad del clúster, para la comunicación privada con Lambda.
+- CI aprobó las pruebas Maven, pero el primer build Docker en GitHub recibió `429` de Maven Central al descargar el wrapper. El Dockerfile ahora reintenta esa descarga. Falta repetir CI/CD en los forks con las credenciales rotativas vigentes y verificar el disparo por push.
