@@ -93,4 +93,21 @@ Las pruebas independientes usan H2 y no necesitan AWS ni los otros microservicio
 .\mvnw.cmd test
 ```
 
-Prueban que la compra y el registro de salida se guardan juntos, que las rutas internas exigen la clave, que la actualización de estado es idempotente y que un fallo SQS conserva el registro para reintento. El despliegue de Órdenes, la conectividad privada con Lambda y la prueba de una compra real de extremo a extremo siguen pendientes.
+Prueban que la compra y el registro de salida se guardan juntos, que las rutas internas exigen la clave, que la actualización de estado es idempotente y que un fallo SQS conserva el registro para reintento.
+
+## Swarm y CI/CD del laboratorio
+
+`stack.swarm.yaml` define dos réplicas de Órdenes, una MySQL con volumen `mysql-data` fijada al nodo `eventpass_db=true`, red overlay y actualizaciones con rollback. La aplicación se ejecuta sin escritura sobre la imagen y usa `/tmp` temporal. Actuator expone `/actuator/health` para el healthcheck del contenedor. MySQL no publica su puerto. El volumen local persiste al reiniciar el stack, pero no migra al worker si se pierde el manager.
+
+En el manager se guarda `/opt/eventpass/ordenes/.env` con permisos `600`. Copia `.env.swarm.example` a `.env.swarm` **local**, completa el JWT compartido y la clave interna, y ejecuta con credenciales AWS Academy vigentes:
+
+```powershell
+python scripts/configure-manager-env.py --service ordenes
+python scripts/deploy-aws-ssm.py --service ordenes --image <CUENTA>.dkr.ecr.us-east-1.amazonaws.com/eventpass-ordenes:<SHA_COMPLETO>
+```
+
+El primer script solo envía configuración al manager mediante SSM; `.env.swarm` está ignorado por Git. El segundo transfiere stack y script al manager, inicia sesión en ECR, despliega y comprueba `2/2` de aplicación y `1/1` de MySQL. Requiere la imagen ya publicada en ECR. Para la primera instalación deja `SQS_ENABLED=false`; el consumidor se habilita después de verificar los tres servicios internos. Las variables del servicio Swarm son visibles para administradores del clúster, por lo que se usan solo credenciales sencillas del laboratorio.
+
+Los workflows `CI Órdenes` y `CD Órdenes` se activan en `develop`. CI ejecuta Maven y construye Docker sin depender de MySQL externo. CD solo despliega desde el fork `git-john-droid/Ordenes`: requiere los secretos temporales `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, ECR en `us-east-1` y el manager activo. Provisiona ECR, publica una imagen etiquetada con el SHA y actualiza Swarm mediante SSM. `workflow_dispatch` permite ejecución manual; `CD_ENABLED=true` en las variables del fork habilita el disparo automático por push. La cuenta principal puede conservar su fork para atribución del trabajo aunque sus Actions estén bloqueadas por facturación.
+
+La prueba integrada de SQS → Lambda → Eventos/Tickets → estado final y el acceso por API Gateway pertenecen a pasos posteriores.

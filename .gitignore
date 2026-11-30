@@ -31,6 +31,8 @@ build/
 
 # Configuracion local con secretos y credenciales
 .env
+.env.swarm
+__pycache__/
 
 ### VS Code ###
 .vscode/
