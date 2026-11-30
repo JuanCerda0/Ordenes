@@ -13,35 +13,38 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.event_pass.ordenes.dto.CrearOrdenRequestDTO;
 import com.event_pass.ordenes.dto.OrdenResponseDTO;
-import com.event_pass.ordenes.model.EstadoOrden;
 import com.event_pass.ordenes.service.OrdenService;
-
-import lombok.RequiredArgsConstructor;
+import com.event_pass.ordenes.security.JwtTokenService;
+import org.springframework.beans.factory.annotation.Autowired;
+import jakarta.validation.Valid;
 
 @RestController
-@RequestMapping("/ordenes")
-@RequiredArgsConstructor
+@RequestMapping({"/api/v1/ordenes", "/ordenes"})
 public class OrdenController {
 
     private final OrdenService ordenService;
+    private final JwtTokenService jwtTokenService;
+
+    @Autowired
+    public OrdenController(OrdenService ordenService, JwtTokenService jwtTokenService) {
+        this.ordenService = ordenService;
+        this.jwtTokenService = jwtTokenService;
+    }
 
     @PostMapping
     public ResponseEntity<OrdenResponseDTO> crearOrden(
-        @RequestBody CrearOrdenRequestDTO request,
+        @Valid @RequestBody CrearOrdenRequestDTO request,
         @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization
     ) {
         OrdenResponseDTO response = ordenService.crearOrden(request, authorization);
-        if (response.getEstado() == EstadoOrden.RECHAZADA) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
-        }
-        if (response.getEstado() == EstadoOrden.ERROR) {
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(response);
-        }
-        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
     }
 
     @GetMapping("/{ordenId}")
-    public ResponseEntity<OrdenResponseDTO> obtenerOrden(@PathVariable Long ordenId) {
-        return ResponseEntity.ok(ordenService.obtenerOrden(ordenId));
+    public ResponseEntity<OrdenResponseDTO> obtenerOrden(@PathVariable Long ordenId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
+        OrdenResponseDTO response = ordenService.obtenerOrden(ordenId);
+        jwtTokenService.validarComprador(authorization, response.getUsuarioId());
+        return ResponseEntity.ok(response);
     }
 }

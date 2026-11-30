@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.vscode
+.env
+.env.*
+target
+src/test
+*.md
+compose*.yaml
+*.log

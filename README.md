@@ -1,293 +1,96 @@
 # EventPass — Microservicio de Órdenes
 
-Microservicio responsable de coordinar la compra de entradas en EventPass. Recibe la solicitud del comprador, valida su identidad mediante el JWT compartido, solicita una reserva de aforo a Eventos y, si la reserva resulta exitosa, pide a Tickets que emita las entradas. Órdenes registra el resultado de la operación en su propia base de datos.
+Órdenes recibe la compra del usuario, valida su JWT y guarda una orden `PENDIENTE`. La reserva de aforo y la emisión de tickets ocurren después, cuando Lambda procesa un mensaje de Amazon SQS. El cliente puede consultar el estado actualizado de la orden.
 
-Este repositorio documenta la implementación académica actual y su contrato de comunicación con Eventos y Tickets.
+Este repositorio mantiene su propia base MySQL; no accede a las bases de Users, Eventos ni Tickets. Java 17, Spring Boot 4.1.1, Spring Data JPA y AWS SDK para Java 2.x son las tecnologías principales.
 
-## Responsabilidades
+## Flujo asíncrono
 
-- Crear y consultar órdenes.
-- Validar que el JWT sea válido, pertenezca al emisor configurado, tenga rol `COMPRADOR` y corresponda al `usuarioId` enviado.
-- Persistir la orden con estado inicial `PENDIENTE`.
-- Solicitar la reserva de aforo al microservicio de Eventos.
-- Solicitar la emisión de entradas a Tickets, reenviando el Bearer token del comprador.
-- Guardar el resultado final: `EMITIDA`, `RECHAZADA` o `ERROR`.
+1. `POST /api/v1/ordenes` valida el Bearer JWT de `COMPRADOR` y comprueba que `sub` coincida con `usuarioId`.
+2. La orden y un registro de salida se guardan en **una transacción MySQL**. La respuesta es `202 Accepted`, estado `PENDIENTE`; no se espera a Eventos ni Tickets.
+3. Con `SQS_ENABLED=true`, un publicador programado envía el registro a `eventpass-ordenes-pendientes` y marca la publicación. Si SQS falla, el registro permanece para reintento. Un fallo después de enviar y antes de marcar puede duplicar el mensaje; Eventos, Tickets y la actualización de estado deben tolerar reintentos por `ordenId`.
+4. Lambda consulta la orden mediante una ruta interna autenticada, pide la reserva a Eventos, solicita la emisión a Tickets cuando hay cupo y actualiza Órdenes a `EMITIDA` o `RECHAZADA`.
 
-Cada microservicio conserva su propia base de datos. Órdenes no consulta directamente las bases de Eventos, Tickets ni Users; se comunica con los otros servicios mediante HTTP.
+El mensaje SQS contiene solo identificadores y cantidad; no incluye JWT ni clave de servicio:
 
-## Tecnologías
+```json
+{"version":1,"tipo":"ORDEN_PENDIENTE","ordenId":901,"usuarioId":12,"eventoId":45,"cantidad":2}
+```
 
-| Componente | Tecnología |
-| --- | --- |
-| Lenguaje | Java 17 |
-| Framework | Spring Boot 4.1.1 |
-| Construcción | Maven Wrapper |
-| API | Spring Web MVC / REST |
-| Persistencia | Spring Data JPA / Hibernate |
-| Base de datos | MySQL 8 |
-| Autenticación entre servicios | JWT firmado con HMAC (JJWT) |
-
-## Puertos y dependencias
-
-| Servicio | Puerto local | Uso desde Órdenes |
-| --- | ---: | --- |
-| Users | 8080 | Emite el JWT del comprador; el comprador lo entrega a Órdenes |
-| Tickets | 8081 | Recibe la solicitud interna de emisión de entradas |
-| Órdenes | 8083 | Orquesta y registra la compra |
-| Eventos | 8084 | Recibe la solicitud interna de reserva de aforo |
-| MySQL de Órdenes | 3307 (host) | Base de datos exclusiva de este servicio |
-
-Las URL de Eventos y Tickets se configuran en el `.env`. Los puertos indicados son los valores locales de esta integración; pueden cambiar según el entorno.
+El publicador usa una cola estándar en `us-east-1`. La configuración y el código de Lambda están documentados en el repositorio Tickets. La cola de fallos de SQS retiene mensajes que agotan los reintentos del consumidor.
 
 ## API
 
-Base URL local: `http://localhost:8083`
+Base local: `http://localhost:8083`. Se conserva `/ordenes` como alias temporal de `/api/v1/ordenes` para clientes existentes.
 
-| Método | Ruta | Autenticación | Descripción |
-| --- | --- | --- | --- |
-| `POST` | `/ordenes` | Bearer JWT de comprador | Coordina una compra y registra su resultado |
-| `GET` | `/ordenes/{ordenId}` | No requerida actualmente | Consulta una orden por su identificador |
+| Método y ruta | Autenticación | Resultado |
+|---|---|---|
+| `POST /api/v1/ordenes` | Bearer JWT de comprador | `202 Accepted`, orden `PENDIENTE` |
+| `GET /api/v1/ordenes/{ordenId}` | Bearer JWT del comprador dueño | Estado de la orden o `404` |
+| `GET /api/v1/interno/ordenes/{ordenId}` | `X-EventPass-Service-Key` | Datos persistidos para que Lambda verifique el mensaje |
+| `PATCH /api/v1/interno/ordenes/{ordenId}/estado` | `X-EventPass-Service-Key` | Cambia a `EMITIDA` o `RECHAZADA` de forma idempotente |
 
-### Crear una orden
+Solicitud de compra:
 
 ```http
-POST /ordenes
+POST /api/v1/ordenes
+Authorization: Bearer <JWT del comprador>
 Content-Type: application/json
-Authorization: Bearer <token-del-comprador>
 ```
 
 ```json
-{
-  "usuarioId": 12,
-  "eventoId": 34,
-  "cantidad": 2
-}
+{"usuarioId":12,"eventoId":45,"cantidad":2}
 ```
 
-Los tres valores deben ser positivos. El `usuarioId` debe coincidir con el `sub` del JWT. El token debe tener el emisor configurado en `JWT_ISSUER` y el claim `rol` con valor `COMPRADOR`.
+El JWT debe estar firmado con el secreto compartido de Users, tener el emisor `eventpass-users`, rol `COMPRADOR` y `sub=12` en este ejemplo. Los identificadores y la cantidad deben ser positivos. La respuesta incluye `ordenId`, `usuarioId`, `eventoId`, `cantidad`, `estado`, `fecha`, `motivo` y `tickets`; mientras la compra está pendiente, `estado` vale `PENDIENTE` y `tickets` es `null`.
 
-#### Compra emitida — `201 Created`
+La consulta pública `GET /api/v1/ordenes/{ordenId}` requiere el JWT del comprador dueño; la consulta de Lambda utiliza la ruta interna y la clave de servicio.
 
-```json
-{
-  "ordenId": 101,
-  "usuarioId": 12,
-  "eventoId": 34,
-  "cantidad": 2,
-  "estado": "EMITIDA",
-  "fecha": "2026-10-09T14:30:00",
-  "motivo": null,
-  "tickets": [
-    { "ticketId": 501, "codigo": "CODIGO-1" },
-    { "ticketId": 502, "codigo": "CODIGO-2" }
-  ]
-}
-```
-
-Los identificadores, códigos y fecha son ilustrativos. Los nombres de los campos reflejan la respuesta implementada.
-
-#### Compra rechazada por falta de aforo — `409 Conflict`
-
-```json
-{
-  "ordenId": 102,
-  "usuarioId": 12,
-  "eventoId": 34,
-  "cantidad": 2,
-  "estado": "RECHAZADA",
-  "fecha": "2026-10-09T14:31:00",
-  "motivo": "AFORO_INSUFICIENTE",
-  "tickets": null
-}
-```
-
-#### Error al comunicarse con un servicio — `502 Bad Gateway`
-
-Cuando Eventos o Tickets falla, o Tickets devuelve una cantidad de entradas distinta a la solicitada, la orden queda en `ERROR`. El campo `motivo` contiene el código entregado por la integración o `CANTIDAD_TICKETS_INCORRECTA`.
-
-```json
-{
-  "ordenId": 103,
-  "usuarioId": 12,
-  "eventoId": 34,
-  "cantidad": 2,
-  "estado": "ERROR",
-  "fecha": "2026-10-09T14:32:00",
-  "motivo": "CANTIDAD_TICKETS_INCORRECTA",
-  "tickets": null
-}
-```
-
-#### Validaciones de solicitud y token
-
-- `400 Bad Request`: falta un identificador/cantidad válido o alguno no es positivo.
-- `401 Unauthorized`: falta el Bearer token, la firma no es válida, el token expiró o el emisor no coincide.
-- `403 Forbidden`: el rol no es `COMPRADOR` o el `usuarioId` no coincide con el usuario autenticado.
-
-Spring produce el cuerpo de error para estas respuestas; actualmente no se define un DTO de error propio para ellas.
-
-### Consultar una orden
+Lambda consulta `GET /api/v1/interno/ordenes/{ordenId}` y compara `ordenId`, `usuarioId`, `eventoId` y `cantidad` con el mensaje antes de producir efectos. Para cerrar la compra, envía:
 
 ```http
-GET /ordenes/101
+PATCH /api/v1/interno/ordenes/901/estado
+X-EventPass-Service-Key: <clave compartida>
+Content-Type: application/json
 ```
-
-Respuesta `200 OK`:
 
 ```json
-{
-  "ordenId": 101,
-  "usuarioId": 12,
-  "eventoId": 34,
-  "cantidad": 2,
-  "estado": "EMITIDA",
-  "fecha": "2026-10-09T14:30:00"
-}
+{"estado":"EMITIDA"}
 ```
 
-La consulta no exige autenticación ni comprueba propiedad de la orden en la implementación actual. Si el identificador no existe, actualmente se produce un error interno; el manejo explícito de `404 Not Found` queda pendiente.
-
-## Flujo de compra
-
-El comprador obtiene primero un JWT de Users y lo presenta al crear la orden. Órdenes valida el token, registra la solicitud y coordina las llamadas síncronas a los otros dos servicios.
-
-```mermaid
-sequenceDiagram
-    actor Comprador
-    participant Users
-    participant Ordenes
-    participant DB as MySQL de Órdenes
-    participant Eventos
-    participant Tickets
-
-    Comprador->>Users: Autenticarse y solicitar JWT
-    Users-->>Comprador: JWT del comprador
-    Comprador->>Ordenes: POST /ordenes + JWT + usuarioId, eventoId, cantidad
-    Ordenes->>Ordenes: Validar firma, emisor, expiración, rol y usuarioId
-    Ordenes->>DB: Guardar orden PENDIENTE
-    Ordenes->>Eventos: POST /interno/eventos/{eventoId}/reservas
-    Eventos-->>Ordenes: Resultado de reserva
-    alt Sin aforo
-        Ordenes->>DB: Actualizar orden a RECHAZADA
-        Ordenes-->>Comprador: 409 Conflict
-    else Reserva realizada
-        Ordenes->>Tickets: POST /interno/tickets + JWT del comprador
-        Tickets-->>Ordenes: ordenId y entradas emitidas
-        alt Emisión completa
-            Ordenes->>DB: Actualizar orden a EMITIDA
-            Ordenes-->>Comprador: 201 Created + entradas
-        else Error de emisión o respuesta inválida
-            Ordenes->>DB: Actualizar orden a ERROR
-            Ordenes-->>Comprador: 502 Bad Gateway
-        end
-    end
-```
-
-### Contratos internos utilizados
-
-Órdenes llama a los siguientes endpoints configurados para la integración local:
-
-1. Eventos: `POST {EVENTOS_URL}/interno/eventos/{eventoId}/reservas`, enviando `{ "ordenId": 101, "cantidad": 2 }`.
-2. Tickets: `POST {TICKETS_URL}/interno/tickets`, enviando `{ "ordenId": 101, "usuarioId": 12, "eventoId": 34, "cantidad": 2 }` y el mismo `Authorization: Bearer ...` validado al inicio.
-
-La respuesta de Tickets debe incluir `ordenId` y una lista `tickets` cuya cantidad sea igual a la solicitada. Órdenes verifica la cantidad antes de marcar la compra como emitida.
+Si no hay cupos, envía `{"estado":"RECHAZADA","motivo":"AFORO_INSUFICIENTE"}`. Una repetición del mismo estado responde `200`; un estado final distinto responde `409`. Otros estados o motivos no permitidos responden `400`. Si `INTERNAL_SERVICE_KEY` está vacía, las dos rutas internas rechazan todas las solicitudes con `401`; una clave configurada debe tener al menos 32 caracteres. La clave se mantiene fuera de Git y de SQS.
 
 ## Configuración local
 
-### Requisitos
+Copia `.env.example` a `.env`, configura el secreto JWT compartido y, para usar Lambda, la clave interna. El archivo `.env` está excluido de Git. Variables principales:
 
-- JDK 17.
-- Docker Desktop y Docker Compose para levantar la base de datos local, o una instancia MySQL compatible.
-- Microservicios de Eventos y Tickets ejecutándose para probar el flujo completo.
+| Variable | Uso |
+|---|---|
+| `SERVER_PORT` | Puerto HTTP; predeterminado `8083` |
+| `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | MySQL exclusivo de Órdenes |
+| `JWT_SECRET_BASE64`, `JWT_ISSUER` | Validación del JWT de Users |
+| `INTERNAL_SERVICE_KEY` | Misma clave que Lambda y Tickets, mínimo 32 caracteres |
+| `SQS_ENABLED` | `false` por defecto para pruebas independientes; `true` activa el publicador |
+| `SQS_QUEUE_URL` | URL completa de `eventpass-ordenes-pendientes` en `us-east-1` |
+| `SQS_PUBLISH_DELAY_MS` | Intervalo de publicación, predeterminado 5000 ms |
 
-### Variables de entorno
+Para probar localmente sin AWS, deja `SQS_ENABLED=false`. La compra queda `PENDIENTE` en MySQL y el registro de salida se conserva hasta activar el publicador. Con SQS activo, el SDK usa las credenciales normales de AWS (perfil local o rol de EC2); ninguna credencial va en el repositorio.
 
-En la raíz del repositorio, copia `.env.example` a `.env` y configura el secreto real compartido con Users y Tickets:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-No reemplaces el secreto compartido por uno distinto en cada servicio: los tres deben verificar los JWT con la misma clave y configuración de emisor. No publiques ni incluyas `.env` en commits.
-
-Variables principales:
-
-| Variable | Valor local sugerido | Descripción |
-| --- | --- | --- |
-| `SERVER_PORT` | `8083` | Puerto HTTP de Órdenes |
-| `EVENTOS_URL` | `http://localhost:8084` | Dirección base de Eventos |
-| `TICKETS_URL` | `http://localhost:8081` | Dirección base de Tickets |
-| `DB_URL` | `jdbc:mysql://localhost:3307/db_ordenes?...` | Conexión a la base propia de Órdenes |
-| `DB_USERNAME` | `root` | Usuario de MySQL local |
-| `DB_PASSWORD` | vacío | Compose local habilita root sin contraseña |
-| `MYSQL_HOST_PORT` | `3307` | Puerto MySQL publicado en el host |
-| `JWT_SECRET_BASE64` | valor del entorno Users/Tickets | Secreto compartido codificado en Base64 |
-| `JWT_ISSUER` | `eventpass-users` | Emisor que se exige al validar el JWT |
-
-### Levantar MySQL
-
-El Compose de este repositorio crea únicamente `db_ordenes`; no crea ni comparte bases de datos con los demás microservicios.
+El Compose local superpone aplicación y base. Usa un nombre de proyecto propio para no mezclarse con otros contenedores de desarrollo:
 
 ```powershell
-docker compose -f compose.mysql.yaml up -d
+docker compose -p eventpass-ordenes-ep3 -f compose.mysql.yaml -f compose.app.yaml up -d --build
+docker compose -p eventpass-ordenes-ep3 -f compose.mysql.yaml -f compose.app.yaml down
 ```
 
-Compose publica MySQL en `127.0.0.1:3307` y conserva los datos en el volumen `eventpass-mysql-data`. Para detener el contenedor:
+La imagen usa compilación multi-stage con Java 17, runtime Alpine, capas Spring Boot y UID 10001. El puerto HTTP se publica solo en `127.0.0.1:8083`; MySQL, en `127.0.0.1:3307`. La aplicación corre con sistema de archivos de solo lectura, `/tmp` temporal y sin capacidades Linux. El volumen MySQL se conserva al ejecutar `down` sin `-v`. En la prueba local, MySQL llegó a `healthy`, la aplicación arrancó y `POST /api/v1/ordenes` sin JWT respondió `401`.
+
+También puedes levantar solo MySQL con `docker compose -f compose.mysql.yaml up -d` y ejecutar la aplicación con `.\mvnw.cmd spring-boot:run` en Windows.
+
+Las pruebas independientes usan H2 y no necesitan AWS ni los otros microservicios:
 
 ```powershell
-docker compose -f compose.mysql.yaml down
+.\mvnw.cmd test
 ```
 
-El esquema `ordenes` se crea o actualiza al iniciar la aplicación porque Hibernate está configurado con `spring.jpa.hibernate.ddl-auto=update`.
-
-### Ejecutar Órdenes
-
-Desde la raíz del proyecto, en PowerShell:
-
-```powershell
-.\mvnw.cmd spring-boot:run
-```
-
-La API quedará disponible en `http://localhost:8083` salvo que se configure otro `SERVER_PORT`.
-
-## Prueba manual con Postman
-
-Para recorrer la compra completa, Users, Eventos, Tickets, MySQL de Órdenes y Órdenes deben estar disponibles y configurados con las direcciones y el secreto JWT correspondientes.
-
-1. Autentícate en Users como comprador y copia el JWT.
-2. Envía `POST http://localhost:8083/ordenes` con `Content-Type: application/json`, `Authorization: Bearer <JWT>` y un JSON con `usuarioId`, `eventoId` y `cantidad` válidos.
-3. Para el caso exitoso, espera `201 Created`, estado `EMITIDA` y la cantidad solicitada de entradas.
-4. Repite con un evento sin aforo para comprobar `409 Conflict` y estado `RECHAZADA`.
-5. Prueba sin token y con un `usuarioId` diferente al del JWT para comprobar `401` y `403` respectivamente.
-6. Consulta el resultado con `GET http://localhost:8083/ordenes/{ordenId}`.
-
-La verificación manual realizada hasta ahora confirmó que Órdenes inicia y crea la tabla `ordenes` en la base local. El flujo completo entre microservicios todavía requiere una prueba integrada con Eventos y Tickets levantados juntos.
-
-## Alcance y limitaciones conocidas
-
-- La coordinación es síncrona mediante HTTP; Órdenes espera las respuestas de Eventos y Tickets.
-- La base MySQL de Órdenes es independiente. La transacción local no puede revertir por sí sola una reserva ya aceptada por Eventos si después falla la emisión de Tickets; no hay compensación automática implementada.
-- No existe todavía una política de reintentos/idempotencia de la compra en Órdenes.
-- `GET /ordenes/{ordenId}` no valida autenticación ni propiedad de la orden.
-- Los errores de orden inexistente aún no se convierten expresamente en `404 Not Found`.
-- El alcance actual no contempla reembolsos ni liberación de entradas.
-- No se incluye despliegue en AWS en esta guía; el objetivo aquí es el contrato de integración local evaluado.
-
-## Estructura del código
-
-```text
-src/main/java/com/event_pass/ordenes/
-├── client/       # Clientes HTTP para Eventos y Tickets
-├── config/       # Configuración de la aplicación
-├── controller/   # Endpoints REST
-├── dto/          # Contratos de solicitud y respuesta
-├── exception/    # Errores de servicios externos
-├── model/        # Entidad Orden y estados
-├── repository/   # Persistencia JPA
-├── security/     # Validación del JWT compartido
-└── service/      # Orquestación de la compra
-```
-
-## Flujo de ramas
-
-El repositorio utiliza `main` para la versión estable, `develop` como rama de integración y ramas `feature/*` para cambios funcionales. Las ramas de trabajo se proponen para revisión mediante PR hacia `develop`; el PR y su revisión los realiza el equipo.
+Prueban que la compra y el registro de salida se guardan juntos, que las rutas internas exigen la clave, que la actualización de estado es idempotente y que un fallo SQS conserva el registro para reintento. El despliegue de Órdenes, la conectividad privada con Lambda y la prueba de una compra real de extremo a extremo siguen pendientes.

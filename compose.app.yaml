@@ -1,0 +1,24 @@
+services:
+  ordenes:
+    build:
+      context: .
+      args:
+        VCS_REF: "${VCS_REF:-local}"
+    image: eventpass-ordenes:local
+    env_file:
+      - .env
+    environment:
+      SERVER_PORT: "8083"
+      DB_URL: jdbc:mysql://mysql:3306/db_ordenes?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
