@@ -1,38 +1,41 @@
 package com.event_pass.ordenes.service;
 
-import java.util.List;
-
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-import com.event_pass.ordenes.client.EventosClient;
-import com.event_pass.ordenes.client.TicketsClient;
+import com.event_pass.ordenes.dto.ActualizarEstadoRequestDTO;
 import com.event_pass.ordenes.dto.CrearOrdenRequestDTO;
 import com.event_pass.ordenes.dto.OrdenResponseDTO;
-import com.event_pass.ordenes.dto.TicketDTO;
-import com.event_pass.ordenes.exception.ServicioExternoException;
 import com.event_pass.ordenes.model.EstadoOrden;
 import com.event_pass.ordenes.model.Orden;
+import com.event_pass.ordenes.model.OrdenPendienteEvento;
+import com.event_pass.ordenes.repository.OrdenPendienteEventoRepository;
 import com.event_pass.ordenes.repository.OrdenRepository;
 import com.event_pass.ordenes.security.JwtTokenService;
 
-import lombok.RequiredArgsConstructor;
-
 @Service
-@RequiredArgsConstructor
 public class OrdenService {
 
     private final OrdenRepository ordenRepository;
-    private final EventosClient eventosClient;
-    private final TicketsClient ticketsClient;
+    private final OrdenPendienteEventoRepository pendienteRepository;
     private final JwtTokenService jwtTokenService;
+
+    @Autowired
+    public OrdenService(OrdenRepository ordenRepository,
+                        OrdenPendienteEventoRepository pendienteRepository,
+                        JwtTokenService jwtTokenService) {
+        this.ordenRepository = ordenRepository;
+        this.pendienteRepository = pendienteRepository;
+        this.jwtTokenService = jwtTokenService;
+    }
 
     @Transactional
     public OrdenResponseDTO crearOrden(CrearOrdenRequestDTO request, String authorization) {
         validarSolicitud(request);
-        String tokenComprador = jwtTokenService.validarComprador(authorization, request.getUsuarioId());
+        jwtTokenService.validarComprador(authorization, request.getUsuarioId());
 
         Orden orden = new Orden();
         orden.setUsuarioId(request.getUsuarioId());
@@ -40,42 +43,8 @@ public class OrdenService {
         orden.setCantidad(request.getCantidad());
         orden.setEstado(EstadoOrden.PENDIENTE);
         orden = ordenRepository.save(orden);
-
-        boolean reservaExitosa;
-        try {
-            reservaExitosa = eventosClient.reservarAforo(
-                orden.getEventoId(), orden.getId(), orden.getCantidad()
-            );
-        } catch (ServicioExternoException exception) {
-            return finalizarConError(orden, exception.getCodigo());
-        }
-
-        if (!reservaExitosa) {
-            orden.setEstado(EstadoOrden.RECHAZADA);
-            ordenRepository.save(orden);
-            return respuesta(orden, "AFORO_INSUFICIENTE", null);
-        }
-
-        List<TicketDTO> tickets;
-        try {
-            tickets = ticketsClient.emitirTickets(
-                orden.getId(),
-                orden.getUsuarioId(),
-                orden.getEventoId(),
-                orden.getCantidad(),
-                tokenComprador
-            );
-        } catch (ServicioExternoException exception) {
-            return finalizarConError(orden, exception.getCodigo());
-        }
-
-        if (tickets == null || tickets.size() != orden.getCantidad()) {
-            return finalizarConError(orden, "CANTIDAD_TICKETS_INCORRECTA");
-        }
-
-        orden.setEstado(EstadoOrden.EMITIDA);
-        ordenRepository.save(orden);
-        return respuesta(orden, null, tickets);
+        pendienteRepository.save(new OrdenPendienteEvento(orden));
+        return respuesta(orden, null);
     }
 
     private void validarSolicitud(CrearOrdenRequestDTO request) {
@@ -89,13 +58,7 @@ public class OrdenService {
         }
     }
 
-    private OrdenResponseDTO finalizarConError(Orden orden, String motivo) {
-        orden.setEstado(EstadoOrden.ERROR);
-        ordenRepository.save(orden);
-        return respuesta(orden, motivo, null);
-    }
-
-    private OrdenResponseDTO respuesta(Orden orden, String motivo, List<TicketDTO> tickets) {
+    private OrdenResponseDTO respuesta(Orden orden, String motivo) {
         return OrdenResponseDTO.builder()
             .ordenId(orden.getId())
             .usuarioId(orden.getUsuarioId())
@@ -104,21 +67,34 @@ public class OrdenService {
             .estado(orden.getEstado())
             .fecha(orden.getFecha())
             .motivo(motivo)
-            .tickets(tickets)
+            .tickets(null)
             .build();
+    }
+
+    @Transactional
+    public OrdenResponseDTO actualizarEstado(Long ordenId, ActualizarEstadoRequestDTO request) {
+        if (request == null || (request.estado() != EstadoOrden.EMITIDA
+                && request.estado() != EstadoOrden.RECHAZADA)
+                || (request.estado() == EstadoOrden.RECHAZADA
+                    && !"AFORO_INSUFICIENTE".equals(request.motivo()))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Estado o motivo no permitido");
+        }
+        Orden orden = ordenRepository.buscarParaActualizar(ordenId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Orden no encontrada"));
+        if (orden.getEstado() == request.estado()) {
+            return respuesta(orden, orden.getEstado() == EstadoOrden.RECHAZADA ? "AFORO_INSUFICIENTE" : null);
+        }
+        if (orden.getEstado() != EstadoOrden.PENDIENTE) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "La orden ya está finalizada");
+        }
+        orden.setEstado(request.estado());
+        ordenRepository.save(orden);
+        return respuesta(orden, request.motivo());
     }
 
     public OrdenResponseDTO obtenerOrden(Long ordenId) {
         Orden orden = ordenRepository.findById(ordenId)
-                .orElseThrow(() -> new RuntimeException("Orden no encontrada con ID: " + ordenId));
-
-        return OrdenResponseDTO.builder()
-                .ordenId(orden.getId())
-                .usuarioId(orden.getUsuarioId())
-                .eventoId(orden.getEventoId())
-                .cantidad(orden.getCantidad())
-                .estado(orden.getEstado())
-                .fecha(orden.getFecha())
-                .build();
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Orden no encontrada"));
+        return respuesta(orden, orden.getEstado() == EstadoOrden.RECHAZADA ? "AFORO_INSUFICIENTE" : null);
     }
 }
