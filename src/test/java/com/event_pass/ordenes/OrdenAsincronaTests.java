@@ -54,6 +54,13 @@ class OrdenAsincronaTests {
         assertTrue(ordenRepository.findById(id).isPresent());
         assertTrue(pendienteRepository.findById(id).isPresent());
 
+        mvc.perform(get("/api/v1/ordenes/{id}", id))
+            .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/v1/ordenes/{id}", id)
+                .header("Authorization", "Bearer " + token()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.estado").value("PENDIENTE"));
+
         mvc.perform(get("/api/v1/interno/ordenes/{id}", id))
             .andExpect(status().isUnauthorized());
         mvc.perform(get("/api/v1/interno/ordenes/{id}", id)
