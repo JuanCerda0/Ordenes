@@ -26,7 +26,7 @@ Base local: `http://localhost:8083`. Se conserva `/ordenes` como alias temporal 
 | Método y ruta | Autenticación | Resultado |
 |---|---|---|
 | `POST /api/v1/ordenes` | Bearer JWT de comprador | `202 Accepted`, orden `PENDIENTE` |
-| `GET /api/v1/ordenes/{ordenId}` | Sin autenticación en el contrato actual | Estado de la orden o `404` |
+| `GET /api/v1/ordenes/{ordenId}` | Bearer JWT del comprador dueño | Estado de la orden o `404` |
 | `GET /api/v1/interno/ordenes/{ordenId}` | `X-EventPass-Service-Key` | Datos persistidos para que Lambda verifique el mensaje |
 | `PATCH /api/v1/interno/ordenes/{ordenId}/estado` | `X-EventPass-Service-Key` | Cambia a `EMITIDA` o `RECHAZADA` de forma idempotente |
 
@@ -43,6 +43,8 @@ Content-Type: application/json
 ```
 
 El JWT debe estar firmado con el secreto compartido de Users, tener el emisor `eventpass-users`, rol `COMPRADOR` y `sub=12` en este ejemplo. Los identificadores y la cantidad deben ser positivos. La respuesta incluye `ordenId`, `usuarioId`, `eventoId`, `cantidad`, `estado`, `fecha`, `motivo` y `tickets`; mientras la compra está pendiente, `estado` vale `PENDIENTE` y `tickets` es `null`.
+
+La consulta pública `GET /api/v1/ordenes/{ordenId}` requiere el JWT del comprador dueño; la consulta de Lambda utiliza la ruta interna y la clave de servicio.
 
 Lambda consulta `GET /api/v1/interno/ordenes/{ordenId}` y compara `ordenId`, `usuarioId`, `eventoId` y `cantidad` con el mensaje antes de producir efectos. Para cerrar la compra, envía:
 
@@ -72,7 +74,18 @@ Copia `.env.example` a `.env`, configura el secreto JWT compartido y, para usar 
 | `SQS_QUEUE_URL` | URL completa de `eventpass-ordenes-pendientes` en `us-east-1` |
 | `SQS_PUBLISH_DELAY_MS` | Intervalo de publicación, predeterminado 5000 ms |
 
-Para probar localmente sin AWS, deja `SQS_ENABLED=false`. La compra queda `PENDIENTE` en MySQL y el registro de salida se conserva hasta activar el publicador. Con SQS activo, el SDK usa las credenciales normales de AWS (perfil local o rol de EC2); ninguna credencial va en el repositorio. El contenedor MySQL local se levanta con `docker compose -f compose.mysql.yaml up -d` y la aplicación con `.\mvnw.cmd spring-boot:run` en Windows.
+Para probar localmente sin AWS, deja `SQS_ENABLED=false`. La compra queda `PENDIENTE` en MySQL y el registro de salida se conserva hasta activar el publicador. Con SQS activo, el SDK usa las credenciales normales de AWS (perfil local o rol de EC2); ninguna credencial va en el repositorio.
+
+El Compose local superpone aplicación y base. Usa un nombre de proyecto propio para no mezclarse con otros contenedores de desarrollo:
+
+```powershell
+docker compose -p eventpass-ordenes-ep3 -f compose.mysql.yaml -f compose.app.yaml up -d --build
+docker compose -p eventpass-ordenes-ep3 -f compose.mysql.yaml -f compose.app.yaml down
+```
+
+La imagen usa compilación multi-stage con Java 17, runtime Alpine, capas Spring Boot y UID 10001. El puerto HTTP se publica solo en `127.0.0.1:8083`; MySQL, en `127.0.0.1:3307`. La aplicación corre con sistema de archivos de solo lectura, `/tmp` temporal y sin capacidades Linux. El volumen MySQL se conserva al ejecutar `down` sin `-v`. En la prueba local, MySQL llegó a `healthy`, la aplicación arrancó y `POST /api/v1/ordenes` sin JWT respondió `401`.
+
+También puedes levantar solo MySQL con `docker compose -f compose.mysql.yaml up -d` y ejecutar la aplicación con `.\mvnw.cmd spring-boot:run` en Windows.
 
 Las pruebas independientes usan H2 y no necesitan AWS ni los otros microservicios:
 
